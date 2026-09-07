@@ -1,0 +1,292 @@
+--- a/app/vjepa/train.py	2026-07-18 16:59:44.908996415 +0000
++++ b/app/vjepa/train.py	2026-07-19 11:57:48.894704256 +0000
+@@ -34,6 +34,25 @@
+ from src.utils.distributed import init_distributed
+ from src.utils.logging import AverageMeter, CSVLogger, get_logger, gpu_timer
+ 
++# -- Part I diagnostics (jepa-optimization/diagnostics), additive only: reads
++# -- .grad after backward(), before optimizer.step() consumes it. Does not
++# -- change any existing computation. See vjepa_integration/CURRICULUM_INTEGRATION_PLAN.md
++# -- for why this is the right tool here (V-JEPA uses stop-gradient + EMA,
++# -- unlike LeWM/LeJEPA) and what it means when vi_gap / beta_hat behave oddly.
++#
++# -- Parts III-IV (richness / surprise / curriculum) share the same jepa-optimization
++# -- checkout. Additive and OFF BY DEFAULT: gated behind `curriculum.enabled` below;
++# -- with it false (the default if the `curriculum` config block is absent), those
++# -- code paths are skipped entirely. See vjepa_integration/
++# -- CURRICULUM_INTEGRATION_PLAN.md for design rationale, cost accounting, and what
++# -- has been tested (tensor unit tests in test_curriculum_hooks.py;
++# -- NOT tested against this real training loop, real data, or a real cluster).
++import sys as _sys
++_sys.path.insert(0, "/path/to/jepa-optimization")  # <-- set this to your checkout of the repo
++from diagnostics.vi_diagnostics import restricted_gap, CoCoercivityTracker
++from diagnostics.richness import RichnessOracle
++from vjepa_integration.curriculum_hooks import ReferenceStudent, oversample_select, uniform_select
++
+ # --
+ log_timings = True
+ log_freq = 10
+@@ -115,6 +134,36 @@
+     num_workers = cfgs_data.get("num_workers", 1)
+     persistent_workers = cfgs_data.get("persistent_workers", True)
+ 
++    # -- Parts III-IV: curriculum (richness + reducible-surprise batch selection).
++    # -- Absent config block or `enabled: false` => fully disabled, identical to
++    # -- unpatched training. See CURRICULUM_INTEGRATION_PLAN.md's suggested rollout
++    # -- order before setting enabled=true on a real run: get Part I's diagnostics
++    # -- showing up first, then log-only per-sample-loss sanity checks, THEN this.
++    cfgs_curriculum = args.get("curriculum", {})
++    curriculum_enabled = cfgs_curriculum.get("enabled", False)
++    oversample_k = cfgs_curriculum.get("oversample_k", 4)
++    curriculum_alpha = cfgs_curriculum.get("alpha", 1.0)
++    curriculum_beta = cfgs_curriculum.get("beta", 1.0)
++    ref_refresh_every = cfgs_curriculum.get("ref_refresh_every", 200)
++    richness_ridge = cfgs_curriculum.get("richness_ridge", 1.0)
++    richness_forgetting = cfgs_curriculum.get("richness_forgetting", 0.98)
++    # "richness_surprise" (default) = the actual curriculum; "random" = the fair
++    # baseline control -- SAME oversampled draw and SAME resulting token-truncation
++    # statistics (MaskCollator's min_keep is a function of the whole collated batch
++    # size, see curriculum_hooks.py's module docstring), plain random subselection
++    # instead of scoring. Comparing "richness_surprise" against curriculum_enabled=false
++    # (no oversampling at all) is NOT a fair comparison; compare it against
++    # mode="random" instead.
++    curriculum_mode = cfgs_curriculum.get("mode", "richness_surprise")
++    assert curriculum_mode in ("richness_surprise", "random"), curriculum_mode
++    if curriculum_enabled:
++        logger.info(
++            f"Curriculum enabled: mode={curriculum_mode}, oversample_k={oversample_k}, "
++            f"alpha={curriculum_alpha}, beta={curriculum_beta}, ref_refresh_every={ref_refresh_every}. "
++            f"Loader batch_size will be bumped to {batch_size * oversample_k} "
++            f"(real training batch size stays {batch_size} after selection)."
++        )
++
+     # -- DATA AUGS
+     cfgs_data_aug = args.get("data_aug")
+     ar_range = cfgs_data_aug.get("random_resize_aspect_ratio", [3 / 4, 4 / 3])
+@@ -195,6 +244,10 @@
+         ("%d", "iter-time(ms)"),
+         ("%d", "gpu-time(ms)"),
+         ("%d", "dataload-time(ms)"),
++        ("%.5f", "vi_gap_r1"),      # Part I: restricted VI-gap (radius=1), post-backward pre-step
++        ("%.5f", "beta_hat"),        # Part I: local co-coercivity estimate (nan until 2nd step)
++        ("%.5f", "curriculum_reducible_surprise_mean"),  # Parts III-IV: nan if disabled
++        ("%.1f", "curriculum_super_batch_size"),         # Parts III-IV: nan if disabled ("%d" would crash on nan)
+     )
+ 
+     # -- init model
+@@ -221,6 +274,10 @@
+     )
+     target_encoder = copy.deepcopy(encoder)
+ 
++    # -- Parts III-IV: read off the encoder's embedding dim now, before DDP wraps it
++    # -- (MultiSeqWrapper stores this as .embed_dim; see src/utils/wrappers.py).
++    curriculum_embed_dim = encoder.embed_dim if curriculum_enabled else None
++
+     if compile_model:
+         logger.info("Compiling encoder, target_encoder, and predictor.")
+         torch._dynamo.config.optimize_ddp = False
+@@ -246,10 +303,15 @@
+     )
+ 
+     # -- init data-loaders/samplers
++    # -- Parts III-IV: request an oversampled super-batch from the loader when the
++    # -- curriculum is enabled; `batch_size` itself (used everywhere else -- LR
++    # -- scaling assumptions in init_opt, mask_meters normalization below, etc.)
++    # -- deliberately stays the real post-selection training size.
++    loader_batch_size = batch_size * oversample_k if curriculum_enabled else batch_size
+     (unsupervised_loader, unsupervised_sampler) = init_data(
+         data=dataset_type,
+         root_path=dataset_paths,
+-        batch_size=batch_size,
++        batch_size=loader_batch_size,
+         training=True,
+         dataset_fpcs=dataset_fpcs,
+         fps=fps,
+@@ -368,6 +430,31 @@
+         gc.disable()
+         gc.collect()
+ 
++    # -- Part I diagnostics: one tracker per rank (each DDP rank sees its own
++    # -- local data shard and its own replica's gradients before all-reduce
++    # -- averages them into optimizer.step() -- a per-rank tracker matches
++    # -- how the rest of this training loop is already sharded, it is not a
++    # -- workaround for anything).
++    coco_tracker = CoCoercivityTracker()
++
++    # -- Parts III-IV: per-rank state (never synchronized across DDP ranks -- see
++    # -- CURRICULUM_INTEGRATION_PLAN.md's "Per-rank state" section for why that's a
++    # -- design decision, not a bug). Built after checkpoint loading above, so the
++    # -- reference snapshot reflects resumed weights, not fresh init, when restarting
++    # -- a run. Neither richness_oracle's running Sigma^{-1} nor the reference
++    # -- snapshot is itself persisted across checkpoints (a known gap, not silently
++    # -- pretended away): a resumed run rebuilds both from the resumed
++    # -- encoder/predictor and starts Sigma^{-1} back at its ridge-regularized prior,
++    # -- which is safe (just a slower warm-up of the population estimate) but worth
++    # -- knowing about.
++    richness_oracle = None
++    reference_student = None
++    if curriculum_enabled and curriculum_mode == "richness_surprise":
++        richness_oracle = RichnessOracle(
++            dim=curriculum_embed_dim, ridge=richness_ridge, forgetting=richness_forgetting
++        )
++        reference_student = ReferenceStudent(encoder, predictor)
++
+     # -- TRAINING LOOP
+     for epoch in range(start_epoch, num_epochs):
+         logger.info("Epoch %d" % (epoch + 1))
+@@ -403,6 +490,10 @@
+ 
+             for _fpc_sample in sample:
+                 bs, fpc = _fpc_sample[0][-1][0].size()
++                # Parts III-IV: `bs` here is the OVERSAMPLED super-batch size when
++                # curriculum is enabled (loader_batch_size, not batch_size), so this
++                # meter reads ~oversample_k instead of ~1.0 in that case -- a
++                # monitoring-only change, not a correctness issue.
+                 mask_meters[fpc].update(bs / batch_size)
+ 
+             def load_clips():
+@@ -417,6 +508,44 @@
+             clips, masks_enc, masks_pred = load_clips()
+             data_elapsed_time_ms = (time.time() - itr_start_time) * 1000.0
+ 
++            # -- Parts III-IV: score the oversampled super-batch and select down to
++            # -- `batch_size` before train_step() ever touches it. One extra
++            # -- (target_encoder + encoder + predictor) forward, no backward, on the
++            # -- WHOLE super-batch -- the real added cost CURRICULUM_INTEGRATION_PLAN.md
++            # -- is explicit about; not hidden here either. Selection is independent
++            # -- PER fpc-group (never across groups -- see curriculum_hooks.py's
++            # -- module docstring for why: dataset_fpcs means different groups can be
++            # -- different sub-batches of different clips, not the same clips at
++            # -- different lengths).
++            curriculum_diag = None
++            if curriculum_enabled and curriculum_mode == "richness_surprise":
++                clips, masks_enc, masks_pred, curriculum_diag = oversample_select(
++                    clips,
++                    masks_enc,
++                    masks_pred,
++                    encoder,
++                    predictor,
++                    target_encoder,
++                    reference_student,
++                    richness_oracle,
++                    apply_masks,
++                    loss_exp,
++                    oversample_k=oversample_k,
++                    alpha=curriculum_alpha,
++                    beta=curriculum_beta,
++                )
++                if itr % ref_refresh_every == 0:
++                    reference_student.refresh(encoder, predictor)
++            elif curriculum_enabled and curriculum_mode == "random":
++                # -- fair baseline control, see curriculum_hooks.py::uniform_select --
++                # -- no model forward pass, so this branch is cheap even though the
++                # -- loader still delivers the oversampled super-batch (needed so this
++                # -- condition sees the SAME token-truncation statistics as the
++                # -- richness_surprise condition, not just the same clip count).
++                clips, masks_enc, masks_pred, curriculum_diag = uniform_select(
++                    clips, masks_enc, masks_pred, oversample_k=oversample_k
++                )
++
+             if sync_gc and (itr + 1) % GARBAGE_COLLECT_ITR_FREQ == 0:
+                 logger.info("Running garbage collection...")
+                 gc.collect()
+@@ -461,6 +590,25 @@
+                     scaler.unscale_(optimizer)
+                 else:
+                     loss.backward()
++
++                # -- Part I diagnostics (additive, does not change any existing
++                # -- computation): read the true-scale gradient (post-unscale_
++                # -- if AMP) now, before optimizer.step() consumes it. Gated to
++                # -- every log_freq steps -- CoCoercivityTracker clones full
++                # -- (param, grad) state, which is real overhead at ViT-g/H
++                # -- scale if done every single step for no reason. NOTE: this
++                # -- means beta_hat is estimated between snapshots log_freq
++                # -- steps apart, not strictly consecutive SGD steps -- a
++                # -- coarser but still meaningful co-coercivity estimate; set
++                # -- log_freq=1 (or a dedicated diag_freq) if you want the
++                # -- exact per-step version for a short diagnostic run.
++                vi_gap, beta_hat = float("nan"), float("nan")
++                if itr % log_freq == 0:
++                    _params = list(encoder.parameters()) + list(predictor.parameters())
++                    vi_gap, _grad_norm = restricted_gap(_params, radius=1.0)
++                    _beta_hat = coco_tracker.update(_params)
++                    beta_hat = _beta_hat if _beta_hat is not None else float("nan")
++
+                 if mixed_precision:
+                     scaler.step(optimizer)
+                     scaler.update()
+@@ -483,12 +631,16 @@
+                     float(loss),
+                     _new_lr,
+                     _new_wd,
++                    vi_gap,
++                    beta_hat,
+                 )
+ 
+             (
+                 loss,
+                 _new_lr,
+                 _new_wd,
++                vi_gap,
++                beta_hat,
+             ), gpu_etime_ms = gpu_timer(train_step)
+             iter_elapsed_time_ms = (time.time() - itr_start_time) * 1000.0
+             loss_meter.update(loss)
+@@ -496,9 +648,33 @@
+             gpu_time_meter.update(gpu_etime_ms)
+             data_elapsed_time_meter.update(data_elapsed_time_ms)
+ 
++            # -- Parts III-IV: aggregate the per-group diagnostics from oversample_select
++            # -- into two scalars for logging (nan when curriculum is disabled, so the
++            # -- CSV schema stays fixed regardless of config).
++            if curriculum_diag is not None:
++                _groups = curriculum_diag["per_group"]
++                curriculum_surprise_mean = float(
++                    np.mean([g["reducible_surprise_selected_mean"] for g in _groups])
++                )
++                curriculum_super_bs = float(sum(g["super_batch_size"] for g in _groups))
++            else:
++                curriculum_surprise_mean = float("nan")
++                curriculum_super_bs = float("nan")
++
+             # -- Logging
+             def log_stats():
+-                csv_logger.log(epoch + 1, itr, loss, iter_elapsed_time_ms, gpu_etime_ms, data_elapsed_time_ms)
++                csv_logger.log(
++                    epoch + 1,
++                    itr,
++                    loss,
++                    iter_elapsed_time_ms,
++                    gpu_etime_ms,
++                    data_elapsed_time_ms,
++                    vi_gap,
++                    beta_hat,
++                    curriculum_surprise_mean,
++                    curriculum_super_bs,
++                )
+                 if (itr % log_freq == 0) or (itr == ipe - 1) or np.isnan(loss) or np.isinf(loss):
+                     logger.info(
+                         "[%d, %5d] loss: %.3f "
+@@ -507,7 +683,9 @@
+                         "[mem: %.2e] "
+                         "[iter: %.1f ms] "
+                         "[gpu: %.1f ms] "
+-                        "[data: %.1f ms]"
++                        "[data: %.1f ms] "
++                        "[vi_gap_r1: %.4f] [beta_hat: %.4f] "
++                        "[curriculum surprise: %.4f, super_bs: %.0f]"
+                         % (
+                             epoch + 1,
+                             itr,
+@@ -519,6 +697,10 @@
+                             iter_time_meter.avg,
+                             gpu_time_meter.avg,
+                             data_elapsed_time_meter.avg,
++                            vi_gap,
++                            beta_hat,
++                            curriculum_surprise_mean,
++                            curriculum_super_bs,
+                         )
+                     )
+ 
